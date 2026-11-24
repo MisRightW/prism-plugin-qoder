@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
-import { chmod, mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -158,6 +158,83 @@ test("Adapter 支持草稿打开并提交首条消息", async () => {
   assert.equal(started.Receipt.Accepted, true);
   assert.equal(started.Receipt.Visible, true);
   assert.equal(started.Visibility.Visible, true);
+});
+
+test("Adapter 支持仅发送图片和文件附件", async () => {
+  const calls = [];
+  const client = {
+    availability: async () => ({ available: true, reason: "" }),
+    start: async (request) => {
+      calls.push({ type: "start", ...request });
+      return { sessionID: "attachment-session" };
+    },
+    send: async (id, text, messageID, attachments) => {
+      calls.push({ type: "send", id, text, messageID, attachments });
+    },
+  };
+  const adapter = new QoderAdapter({ client, ideBridge: { status: async () => false } });
+  const started = await adapter.startSessionWithMessage({
+    Cwd: "/tmp/project",
+    Message: {
+      PrismMessageID: "image-message",
+      Attachments: [{ LocalPath: "/tmp/sample.png", Name: "sample.png", MIMEType: "image/png" }],
+    },
+  });
+  await adapter.send(started.Session, {
+    PrismMessageID: "file-message",
+    Attachments: [{ LocalPath: "/tmp/spec.pdf", Name: "spec.pdf", MIMEType: "application/pdf" }],
+  });
+  assert.deepEqual(calls[0], {
+    type: "start",
+    prompt: "",
+    cwd: "/tmp/project",
+    attachments: [{ LocalPath: "/tmp/sample.png", Name: "sample.png", MIMEType: "image/png" }],
+  });
+  assert.equal(calls[1].type, "send");
+  assert.equal(calls[1].id, "attachment-session");
+  assert.equal(calls[1].text, "");
+  assert.deepEqual(calls[1].attachments, [{ LocalPath: "/tmp/spec.pdf", Name: "spec.pdf", MIMEType: "application/pdf" }]);
+});
+
+test("Qoder CDP 通过拖放入口上传图片和文件附件", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "qoder-upload-"));
+  const image = join(directory, "sample.png");
+  const documentFile = join(directory, "spec.pdf");
+  await Promise.all([writeFile(image, "image"), writeFile(documentFile, "document")]);
+  const sends = [];
+  const evaluations = [];
+  try {
+    const page = {
+      send: async (method, params) => {
+        sends.push({ method, params });
+        if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
+        if (method === "DOM.querySelector" && params.selector === 'input[type="file"]') return {};
+        if (method === "DOM.querySelector" && params.selector.startsWith("#prism-qoder-upload-")) return { nodeId: 2 };
+        if (method === "DOM.setFileInputFiles") return {};
+        throw new Error(`未预期的 CDP 调用：${method}`);
+      },
+      evaluate: async (script) => {
+        evaluations.push(script);
+        if (script.includes("DataTransfer")) return { dropped: true };
+        return undefined;
+      },
+    };
+    const client = new QoderCdpClient({ launch: false });
+    const metadata = await client.uploadAttachments(page, [
+      { LocalPath: image, Name: "sample.png", MIMEType: "image/png" },
+      { LocalPath: documentFile, Name: "spec.pdf", MIMEType: "application/pdf" },
+    ]);
+    assert.deepEqual(metadata, [
+      { name: "sample.png", mime_type: "image/png", kind: "image" },
+      { name: "spec.pdf", mime_type: "application/pdf", kind: "file" },
+    ]);
+    assert.deepEqual(sends.find((call) => call.method === "DOM.setFileInputFiles")?.params.files, [image, documentFile]);
+    assert.ok(evaluations.some((script) => script.includes("document.createElement('input')")));
+    assert.ok(evaluations.some((script) => script.includes("DataTransfer")));
+    assert.ok(evaluations.at(-1).includes(".remove()"));
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test("QoderClient 列出跨工作区的完整会话目录", async () => {

@@ -16,6 +16,10 @@ function sessionID(session) {
   return String(session?.NativeSessionID || session?.NativeThreadID || "");
 }
 
+function 消息附件(message) {
+  return Array.isArray(message?.Attachments) ? message.Attachments : [];
+}
+
 function historyItem(item, index) {
   const role = String(item?.role || item?.message?.role || "assistant");
   const blocks = Array.isArray(item?.message?.content) ? item.message.content : [];
@@ -130,9 +134,10 @@ export class QoderAdapter {
     const draft = this.drafts.get(draftID);
     if (!draft) throw new Error("Qoder 草稿已失效");
     const text = String(req?.Message?.Text || "").trim();
-    if (!text) throw new Error("Qoder 首条消息不能为空");
-    const { sessionID: id } = await this.client.start({ prompt: text, cwd: draft.Cwd, attachments: req?.Message?.Attachments || [] });
-    if (!id) throw new Error("Qoder CLI 未返回会话 ID");
+    const attachments = 消息附件(req?.Message);
+    if (!text && !attachments.length) throw new Error("Qoder 首条消息不能为空");
+    const { sessionID: id } = await this.client.start({ prompt: text, cwd: draft.Cwd, attachments });
+    if (!id) throw new Error("Qoder Desktop 未返回会话 ID");
     this.drafts.delete(draftID);
     const session = toSession(id, draft.Cwd);
     const nativeMessageID = `qoder:${id}:${req?.Message?.PrismMessageID || randomUUID()}`;
@@ -161,15 +166,16 @@ export class QoderAdapter {
   async send(session, message) {
     const id = sessionID(session);
     const text = String(message?.Text || "").trim();
-    if (!id || !text) throw new Error("Qoder 续聊需要会话 ID 与消息正文");
+    const attachments = 消息附件(message);
+    if (!id || (!text && !attachments.length)) throw new Error("Qoder 续聊需要会话 ID，以及消息正文或附件");
     let canonicalID = id;
     const nativeMessageID = `qoder:${id}:${message.PrismMessageID || randomUUID()}`;
     try {
-      await this.client.send(id, text, nativeMessageID, message?.Attachments || []);
+      await this.client.send(id, text, nativeMessageID, attachments);
     } catch (error) {
       if (!this.attachedSessions.has(id)) throw error;
       const cwd = this.attachedSessions.get(id) || process.cwd();
-      const run = await this.client.start({ prompt: text, cwd, resume: id, attachments: message?.Attachments || [] });
+      const run = await this.client.start({ prompt: text, cwd, resume: id, attachments });
       canonicalID = run.sessionID;
       this.client.registerTurn?.(canonicalID, nativeMessageID, { initial: true });
       this.attachedSessions.delete(id);

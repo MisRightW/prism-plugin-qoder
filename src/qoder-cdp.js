@@ -343,9 +343,48 @@ export class QoderCdpClient {
     if (!files.length) return [];
     const document = await page.send("DOM.getDocument", { depth: -1, pierce: true });
     const node = await page.send("DOM.querySelector", { nodeId: document.root.nodeId, selector: 'input[type="file"]' });
-    if (!node?.nodeId) throw new Error("Qoder 页面未提供附件上传控件");
-    await page.send("DOM.setFileInputFiles", { nodeId: node.nodeId, files: files.map((item) => item.path) });
-    await page.evaluate(`(() => { const node = document.querySelector('input[type="file"]'); if (node) node.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    if (node?.nodeId) {
+      await page.send("DOM.setFileInputFiles", { nodeId: node.nodeId, files: files.map((item) => item.path) });
+      await page.evaluate(`(() => { const node = document.querySelector('input[type="file"]'); if (node) node.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+      return files.map((item) => ({ name: item.name, mime_type: item.mimeType, kind: item.mimeType.startsWith("image/") ? "image" : "file" }));
+    }
+
+    // 新版 Qoder 通过 Electron 原生选择器添加附件，页面没有常驻 file input；改用其已注册的拖放入口。
+    const inputID = `prism-qoder-upload-${randomUUID()}`;
+    await page.evaluate(`(() => {
+      const input = document.createElement('input');
+      input.id = ${JSON.stringify(inputID)};
+      input.type = 'file';
+      input.multiple = true;
+      input.style.display = 'none';
+      document.body.appendChild(input);
+    })()`);
+    try {
+      const transientDocument = await page.send("DOM.getDocument", { depth: -1, pierce: true });
+      const transientNode = await page.send("DOM.querySelector", { nodeId: transientDocument.root.nodeId, selector: `#${inputID}` });
+      if (!transientNode?.nodeId) throw new Error("Qoder 附件上传准备失败");
+      await page.send("DOM.setFileInputFiles", { nodeId: transientNode.nodeId, files: files.map((item) => item.path) });
+      const result = await page.evaluate(`(() => {
+        const input = document.getElementById(${JSON.stringify(inputID)});
+        const composer = Array.from(document.querySelectorAll('div')).find((node) => node.classList.contains('group/chat-composer'));
+        if (!(input instanceof HTMLInputElement) || !(composer instanceof HTMLElement) || !input.files?.length) return { dropped: false };
+        const transfer = new DataTransfer();
+        for (const file of input.files) transfer.items.add(file);
+        for (const type of ['dragenter', 'dragover', 'drop']) {
+          composer.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer }));
+        }
+        return { dropped: transfer.files.length === input.files.length };
+      })()`);
+      if (!result?.dropped) throw new Error("Qoder 页面未接受附件拖放");
+      // 等待 Qoder 的拖放处理器将附件写入 composer 状态，避免紧接着发送时遗漏附件。
+      await 等待(200);
+    } finally {
+      try {
+        await page.evaluate(`(() => document.getElementById(${JSON.stringify(inputID)})?.remove())()`);
+      } catch {
+        // 页面切换时临时输入会随文档销毁，无需覆盖原始上传错误。
+      }
+    }
     return files.map((item) => ({ name: item.name, mime_type: item.mimeType, kind: item.mimeType.startsWith("image/") ? "image" : "file" }));
   }
 
