@@ -205,10 +205,13 @@ function 页面脚本(包含控件 = false) {
 }
 
 export class QoderCdpClient {
-  constructor({ fetcher = globalThis.fetch, endpoint = process.env.PRISM_QODER_CDP_URL || "", launch = process.env.PRISM_QODER_CDP_AUTOSTART !== "false" } = {}) {
+  constructor({ fetcher = globalThis.fetch, endpoint = process.env.PRISM_QODER_CDP_URL || "", launch = process.env.PRISM_QODER_CDP_AUTOSTART !== "false", pollIntervalMs = 500, maxPolls = 600, stablePollsRequired = 6 } = {}) {
     this.fetcher = fetcher;
     this.endpoint = endpoint;
     this.launch = launch;
+    this.pollIntervalMs = pollIntervalMs;
+    this.maxPolls = maxPolls;
+    this.stablePollsRequired = stablePollsRequired;
     this.pageInfo = null;
     this.launchProcess = null;
     this.runs = new Map();
@@ -442,17 +445,20 @@ export class QoderCdpClient {
   async waitForVisibleReply(run, prompt) {
     let previous = "";
     let stablePolls = 0;
-    for (let i = 0; i < 600; i += 1) {
-      await 等待(500);
+    let completed = false;
+    for (let i = 0; i < this.maxPolls; i += 1) {
+      await 等待(this.pollIntervalMs);
       try {
         const state = await this.inspect();
         if (state.selected?.id && state.selected.id !== run.id) continue;
         const assistant = [...(state.messages || [])].reverse().find((item) => item.assistant)?.assistant;
         const reply = 文本(assistant?.content);
+        const replyID = 文本(assistant?.id);
         if (reply && reply !== previous && !reply.includes(prompt)) {
           previous = reply;
           stablePolls = 0;
           run.summary = reply.slice(-2000);
+          run.replyEvidence = replyID || createHash("sha256").update(reply).digest("hex");
         } else if (reply && reply === previous) {
           stablePolls += 1;
         }
@@ -462,11 +468,16 @@ export class QoderCdpClient {
           const approvalEvent = { ID: `qoder:cdp:approval:${state.approval.approval_request_id}`, Type: "approval.required", Status: "waiting_approval", Summary: state.approval.title || "Qoder 需要用户选择", Payload: { approval: state.approval }, CreatedAt: new Date().toISOString() };
           run.events.push(approvalEvent);
         }
-        if (i >= 8 && run.summary && stablePolls >= 6 && !state.busy && !state.approval) break;
+        if (i >= 8 && run.summary && stablePolls >= this.stablePollsRequired && !state.busy && !state.approval) {
+          completed = true;
+          break;
+        }
       } catch { /* 页面刷新期间下一轮继续读取。 */ }
     }
-    run.status = "completed";
-    const event = { ID: `qoder:cdp:${randomUUID()}`, Type: "run.completed", Status: "completed", Summary: run.summary || "Qoder 已完成处理", Payload: {}, CreatedAt: new Date().toISOString() };
+    const status = completed ? "completed" : "failed";
+    run.status = status;
+    const evidence = run.replyEvidence || createHash("sha256").update(`${run.id}:${run.summary || "timeout"}`).digest("hex");
+    const event = { ID: `qoder:cdp:${run.id}:${status}:${evidence}`, Type: status === "completed" ? "run.completed" : "run.failed", Status: status, Summary: run.summary || "Qoder 回复超时或页面未确认完成", Payload: { evidence }, CreatedAt: new Date().toISOString() };
     run.events.push(event);
     run.events.close();
     run.resolve(event);

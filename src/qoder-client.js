@@ -1,10 +1,14 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { accessSync, constants, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 
 function now() {
   return new Date().toISOString();
+}
+
+function 稳定事件证据(...values) {
+  return createHash("sha256").update(values.map((value) => String(value || "")).join("\u001f")).digest("hex");
 }
 
 function textFromContent(content) {
@@ -218,14 +222,15 @@ export class QoderClient {
           const assistantText = message?.type === "assistant" ? textFromContent(message?.message?.content) : "";
           if (assistantText) {
             run.summary = assistantText;
-            events.push({ ID: `qoder:${run.id || "pending"}:${randomUUID()}`, Type: "assistant.message", Status: "running", Summary: assistantText, Payload: {}, CreatedAt: now() });
+            const evidence = 稳定事件证据(run.id, run.activeTurnID, "assistant", assistantText);
+            events.push({ ID: `qoder:${run.id || "pending"}:assistant:${evidence}`, Type: "assistant.message", Status: "running", Summary: assistantText, Payload: {}, CreatedAt: now() });
           }
           if (message?.type === "result") {
             const successful = message.subtype === "success";
             run.status = successful ? "completed" : "failed";
             run.summary = typeof message.result === "string" ? message.result : (message.errors?.join("；") || run.summary || "Qoder 执行结束");
             events.push({
-              ID: `qoder:${run.id || "pending"}:result:${randomUUID()}`,
+              ID: `qoder:${run.id || "pending"}:result:${稳定事件证据(run.id, run.activeTurnID, run.status, run.summary)}`,
               Type: successful ? "run.completed" : "run.failed",
               Status: run.status,
               Summary: run.summary,
@@ -239,7 +244,7 @@ export class QoderClient {
         if (!run.id) rejectSession(error);
         run.status = "failed";
         run.summary = error instanceof Error ? error.message : String(error);
-        events.push({ ID: `qoder:pending:error:${randomUUID()}`, Type: "run.failed", Status: "failed", Summary: run.summary, Payload: {}, CreatedAt: now() });
+        events.push({ ID: `qoder:${run.id || "pending"}:failed:${稳定事件证据(run.id, run.activeTurnID, "failed", run.summary)}`, Type: "run.failed", Status: "failed", Summary: run.summary, Payload: {}, CreatedAt: now() });
       } finally {
         run.finished = true;
         events.close();

@@ -237,6 +237,29 @@ test("Qoder CDP 通过拖放入口上传图片和文件附件", async () => {
   }
 });
 
+test("Qoder CDP 未确认回复时返回稳定 ID 的失败事件", async () => {
+  const client = new QoderCdpClient({ launch: false, pollIntervalMs: 0, maxPolls: 1 });
+  client.inspect = async () => ({ selected: { id: "session-timeout" }, messages: [], busy: true, approval: null });
+  const events = [];
+  const run = {
+    id: "session-timeout",
+    status: "running",
+    summary: "",
+    events: { push: (event) => events.push(event), close: () => {} },
+    pendingApprovals: new Map(),
+    resolve: () => {},
+  };
+  await client.waitForVisibleReply(run, "测试消息");
+  assert.equal(run.status, "failed");
+  assert.equal(events[0].Type, "run.failed");
+  assert.match(events[0].ID, /^qoder:cdp:session-timeout:failed:[a-f0-9]{64}$/);
+  const firstID = events[0].ID;
+  events.length = 0;
+  const secondRun = { ...run, events: { push: (event) => events.push(event), close: () => {} } };
+  await client.waitForVisibleReply(secondRun, "测试消息");
+  assert.equal(events[0].ID, firstID);
+});
+
 test("QoderClient 列出跨工作区的完整会话目录", async () => {
   let received;
   const client = new QoderClient({
